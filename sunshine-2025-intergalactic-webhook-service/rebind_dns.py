@@ -14,7 +14,7 @@ while True:
     if len(packet) < 12:
         continue
 
-    # Walk one uncompressed DNS question and retain its QTYPE/QCLASS verbatim.
+    # Walk one uncompressed DNS question and retain its QTYPE/QCLASS .
     cursor = 12
     while cursor < len(packet) and packet[cursor] != 0:
         cursor += packet[cursor] + 1
@@ -23,8 +23,6 @@ while True:
         continue
 
     seen += 1
-    # register() validates once, trigger() validates again, and requests.post()
-    # resolves a third time when it opens the TCP connection.
     answer_ip = "8.8.8.8" if seen <= 2 else "127.0.0.1"
     header = packet[:2] + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00"
     answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 0, 4) + socket.inet_aton(answer_ip)

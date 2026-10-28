@@ -2,13 +2,15 @@
 
 *Securinets CTF Quals 2025 · web*
 
-`Puzzle` is a pleasant-looking collaborative-writing application with a very unhelpful security model. The useful exploit is not an injection or a magic Flask trick; it is a chain of ordinary authorization mistakes. The application lets a browser choose its own role, accepts a collaboration request without checking who received it, exposes a collaborator UUID in HTML, and returns plaintext passwords from an editor-visible API.
+`Puzzle` is a Flask application for writing articles with other users. The supplied source shows that `/data/` is restricted to administrators and contains the files needed to recover the flag. We start with registration and work toward an admin login through the collaboration feature.
+
+The chain uses several authorization mistakes. We can choose an editor role, accept a request addressed to someone else, and read passwords through an editor-only profile API. The missing piece between those steps is the admin's UUID, the unique identifier used to select their profile.
 
 > **Idea:** register as an editor, send a collaboration request to `admin`, accept that outgoing request as myself, use the resulting article to learn the admin UUID, then read the admin password and open the protected archive.
 
 ## The role the browser was not supposed to choose
 
-The registration UI intends to create ordinary users, but the endpoint accepts the role as a form field:
+The registration form sends `role=2` for an ordinary user. The `/confirm-register` endpoint accepts the role from the submitted form, however, and blocks only the admin role before checking its role map:
 
 ```python
 role = request.form.get('role', '2')
@@ -18,7 +20,7 @@ if role == '0':
     return jsonify({'error': 'Admin registration is not allowed.'}), 403
 ```
 
-`role=1` is enough to become an editor. That does not make us an administrator, but it grants access to `/users/<uuid>`, an endpoint that returns far more than a profile should:
+Sending `role=1` with the username and email is enough to become an editor. Registration also creates a session, so the solver can continue without a separate login. The editor role grants access to `/users/<uuid>`, whose query includes the stored plaintext password:
 
 ```sql
 SELECT uuid, username, email, phone_number, role, password
@@ -26,13 +28,13 @@ FROM users
 WHERE uuid = ?
 ```
 
-The remaining problem is learning a useful UUID.
+That endpoint checks the caller's role but does not restrict which user's UUID an editor can request. If we knew the admin UUID, we could read the admin password immediately. Knowing the username `admin` is not enough to call this endpoint, so the next step is to find its UUID through an article.
 
 ## Accepting a request addressed to somebody else
 
-The seeded account is named `admin`. As an editor, I can create a collaboration request that names that account as its recipient. The outgoing-request page leaks the request UUID in a hidden span; that is merely an identifier, so leaking it would normally not be enough to matter.
+The seeded account is named `admin`. As an editor, I submit an article to `/publish` with `collaborator=admin`. This creates a pending collaboration request addressed to the admin. On `/collaborations`, my outgoing request's UUID appears in a hidden HTML span. A hidden element is still present in the response and can be read by the solver. The identifier should not, by itself, authorize me to accept the request.
 
-The acceptance handler is where ownership disappears:
+The handler for `POST /collab/accept/<request_uuid>` looks up that request and creates the article. The relevant database operations are:
 
 ```python
 c.execute('SELECT * FROM collab_requests WHERE uuid = ?', (request_uuid,))
@@ -45,7 +47,7 @@ c.execute('''
       request['from_uuid'], request['to_uuid']))
 ```
 
-It checks that I am logged in and not an admin. It never checks that my session UUID equals `request['to_uuid']`. I can therefore accept my own outgoing request even though it was addressed to `admin`.
+It checks that I am logged in and not an admin. It never checks that my session UUID equals `request['to_uuid']`, the intended recipient. I can therefore accept my own outgoing request even though it was addressed to `admin`. The article is created with me as its author and the admin as its collaborator, without the admin doing anything.
 
 The new article is co-authored with the administrator, and the article template includes both identifiers in hidden spans:
 
@@ -53,7 +55,7 @@ The new article is co-authored with the administrator, and the article template 
 <span class="d-none collaborator-uuid">{{ article.collaborator_uuid }}</span>
 ```
 
-That turns a missing ownership check into the UUID needed by the editor profile API. The API returns the administrator's plaintext password, and a normal login opens `/data/`.
+The solver opens the article through `/home` and reads `collaborator-uuid` from its HTML. This is the admin's user UUID, not the collaboration-request UUID used in the previous step. Supplying it to `/users/<uuid>` returns the admin's plaintext password. The solver logs out of the editor session and logs in normally as `admin`, gaining access to `/data/`.
 
 ```mermaid
 flowchart LR
@@ -67,7 +69,7 @@ flowchart LR
 
 ## The last lock is only a string in a PE file
 
-The administrator-only data directory provides `dbconnect.exe` and `secrets.zip`. The executable is not a reversing obstacle; its printable configuration supplies the archive password:
+The administrator-only directory provides `dbconnect.exe` and the encrypted `secrets.zip`. The Windows executable uses the PE (Portable Executable) format, but we do not need to run or disassemble it. Its raw bytes contain a readable configuration with the archive password:
 
 ```text
 server = '127.0.0.1'
@@ -76,15 +78,23 @@ username = 'sa'
 password = 'PUZZLE+7011_X207+!*'
 ```
 
-Passing that value to Python's `zipfile` reads `data.txt` from the encrypted archive.
+The solver extracts the bytes between the quotes and passes them directly to Python's `zipfile` module. These lines perform the final step after downloading both files:
+
+```python
+zip_password = match(rb"password = '([^']+)'", exe, "ZIP password")
+with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+    flag = zf.read("data.txt", pwd=zip_password).decode().strip()
+```
+
+`match` is the solver's helper that returns the first captured regex group. The archive password remains bytes, as `zipfile` expects. Successfully decrypting `data.txt` gives the flag.
 
 The only parsing mistake I made while re-deriving the chain was looking for the JavaScript `acceptCollaboration('...')` call on `/collaborations`. That code is rendered only for *incoming* requests. Mine was outgoing, so its UUID appears in the hidden span directly before the pending badge. Reading the template, rather than guessing at the DOM, made both the parser and the authorization failure obvious.
 
-[`solve.py`](solve.py) follows the entire path using a fresh random editor account. It never modifies the database or needs a guessed administrator UUID.
+[`solve.py`](solve.py) follows this path using a fresh random editor account. Registration, the collaboration request, and its acceptance all write to the database through normal application routes; the solver does not edit the database directly or guess the admin UUID.
 
 ## Local run
 
-The supplied [`puzzle-official-source.tar.gz`](puzzle-official-source.tar.gz) is an untouched copy of the organizer's [public source](https://github.com/securinets-insat/Securinets-Quals-CTF-2025-Public/tree/main/web/Puzzle), challenge manifest, Windows utility, and encrypted archive. Extract it and start the Flask image:
+The supplied [`puzzle-official-source.tar.gz`](puzzle-official-source.tar.gz) contains the organizer's [public source](https://github.com/securinets-insat/Securinets-Quals-CTF-2025-Public/tree/main/web/Puzzle), challenge manifest, Windows utility, and encrypted archive. From this directory, extract it and start the Flask image:
 
 ```sh
 puzzle_dir=$(mktemp -d)
@@ -100,8 +110,8 @@ python3 -m pip install requests
 python3 solve.py --url http://127.0.0.1:31362
 ```
 
-The application generates account UUIDs at runtime, which is why they differ in every capture. The static challenge flag is declared in the supplied manifest.
+The application generates account UUIDs at runtime, so they can differ between fresh instances and registrations. The supplied manifest lists the static challenge flag, and decrypting the included `secrets.zip` with the password above confirms it. The screenshot shows the same value after the full HTTP chain:
 
 ![A fresh local run: editor creation through archive extraction.](images/local-solver-run.png)
 
-The fix is straightforward but comprehensive: assign privilege on the server, compare a collaboration request's recipient with the current session before accepting it, expose only necessary profile fields, and never store passwords in plaintext. Any one of those changes would weaken this chain; all of them are necessary to close it.
+The ownership check belongs in the acceptance handler: the current user must be the request's recipient. The role-selection bug and password disclosure are separate problems. Fixing acceptance blocks this route to the admin UUID, but editors should still never receive other users' plaintext passwords.
